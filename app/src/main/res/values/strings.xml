@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">SyncCast</string>
+    <string name="host_title">SyncCast Host</string>
+    <string name="client_title">SyncCast Client</string>
+</resources>
