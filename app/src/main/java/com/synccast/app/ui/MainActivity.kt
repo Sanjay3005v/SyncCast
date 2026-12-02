@@ -20,9 +20,11 @@ import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
 import com.synccast.app.service.ClientService
 import com.synccast.app.service.HostService
+import com.synccast.app.util.DebugLogger
 
 class MainActivity : ComponentActivity() {
 
+    private val tag = "MainActivity"
     private lateinit var mediaProjectionManager: MediaProjectionManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,12 +39,16 @@ class MainActivity : ComponentActivity() {
                 val isHostRunning by HostService.isRunning.collectAsState()
                 val isClientRunning by ClientService.isRunning.collectAsState()
 
+                var hasNearbyWifiPermission by remember {
+                    mutableStateOf(checkNearbyWifiPermission())
+                }
+
                 // MediaProjection permission launcher
                 val mediaProjectionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult()
                 ) { result ->
                     if (result.resultCode == RESULT_OK && result.data != null) {
-                        // Crucial: Start MediaProjection Foreground service right after permission granted
+                        DebugLogger.i(tag, "MediaProjection permission granted -> starting HostService")
                         val startIntent = Intent(this, HostService::class.java).apply {
                             action = HostService.ACTION_START
                             putExtra(HostService.EXTRA_RESULT_CODE, result.resultCode)
@@ -50,6 +56,7 @@ class MainActivity : ComponentActivity() {
                         }
                         ContextCompat.startForegroundService(this, startIntent)
                     } else {
+                        DebugLogger.w(tag, "MediaProjection permission denied")
                         Toast.makeText(this, "Screen capture permission denied", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -58,13 +65,17 @@ class MainActivity : ComponentActivity() {
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) { permissions ->
-                    val allGranted = permissions.entries.all { it.value }
-                    if (!allGranted) {
+                    permissions.forEach { (perm, granted) ->
+                        DebugLogger.i(tag, "Permission ${perm.substringAfterLast('.')}: $granted")
+                    }
+                    hasNearbyWifiPermission = checkNearbyWifiPermission()
+                    if (!permissions.entries.all { it.value }) {
                         Toast.makeText(this, "Some required permissions were not granted", Toast.LENGTH_SHORT).show()
                     }
                 }
 
                 LaunchedEffect(Unit) {
+                    logPermissionSummary()
                     checkAndRequestPermissions(permissionLauncher)
                 }
 
@@ -78,9 +89,10 @@ class MainActivity : ComponentActivity() {
                     is Screen.Host -> {
                         HostScreen(
                             isStreaming = isHostRunning,
+                            hasNearbyWifiPermission = hasNearbyWifiPermission,
+                            onRequestPermissions = { checkAndRequestPermissions(permissionLauncher) },
                             onBack = { currentScreen = Screen.Home },
                             onStartStream = {
-                                // Request MediaProjection capture permission
                                 mediaProjectionLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
                             },
                             onStopStream = {
@@ -94,24 +106,54 @@ class MainActivity : ComponentActivity() {
                     is Screen.Join -> {
                         JoinScreen(
                             isConnected = isClientRunning,
+                            hasNearbyWifiPermission = hasNearbyWifiPermission,
+                            onRequestPermissions = { checkAndRequestPermissions(permissionLauncher) },
                             onBack = { currentScreen = Screen.Home },
-                            onConnectToggle = {
-                                if (isClientRunning) {
-                                    val stopIntent = Intent(this, ClientService::class.java).apply {
-                                        action = ClientService.ACTION_STOP
-                                    }
-                                    startService(stopIntent)
-                                } else {
-                                    val startIntent = Intent(this, ClientService::class.java).apply {
-                                        action = ClientService.ACTION_START
-                                    }
-                                    ContextCompat.startForegroundService(this, startIntent)
+                            onConnectToHost = { hostIp, port ->
+                                val startIntent = Intent(this, ClientService::class.java).apply {
+                                    action = ClientService.ACTION_START
+                                    putExtra(ClientService.EXTRA_HOST_IP, hostIp)
+                                    putExtra(ClientService.EXTRA_HOST_PORT, port)
                                 }
+                                ContextCompat.startForegroundService(this, startIntent)
+                            },
+                            onDisconnect = {
+                                val stopIntent = Intent(this, ClientService::class.java).apply {
+                                    action = ClientService.ACTION_STOP
+                                }
+                                startService(stopIntent)
                             }
                         )
                     }
                 }
             }
+        }
+    }
+
+    private fun checkNearbyWifiPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun logPermissionSummary() {
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.ACCESS_WIFI_STATE,
+            Manifest.permission.CHANGE_WIFI_MULTICAST_STATE
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        perms.forEach { perm ->
+            val granted = ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+            DebugLogger.d(tag, "Check ${perm.substringAfterLast('.')}: granted=$granted (SDK ${Build.VERSION.SDK_INT})")
         }
     }
 
@@ -131,6 +173,7 @@ class MainActivity : ComponentActivity() {
         }
 
         if (missing.isNotEmpty()) {
+            DebugLogger.i(tag, "Requesting permissions: ${missing.joinToString { it.substringAfterLast('.') }}")
             launcher.launch(missing.toTypedArray())
         }
     }
@@ -144,9 +187,11 @@ class MainActivity : ComponentActivity() {
                 }
                 startActivity(intent)
             } catch (e: Exception) {
-                // Fallback to general battery settings
-                val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                startActivity(fallbackIntent)
+                try {
+                    val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    startActivity(fallbackIntent)
+                } catch (_: Exception) {
+                }
             }
         }
     }
