@@ -52,7 +52,7 @@
             android:name=".service.HostService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|microphone" />
+            android:foregroundServiceType="mediaProjection|mediaPlayback" />
 
         <!-- Client Foreground Service: for UDP receiving, clock sync & AudioTrack playback -->
         <service

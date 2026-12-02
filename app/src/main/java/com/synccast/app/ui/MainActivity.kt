@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
+import com.synccast.app.capture.AudioSourceMode
 import com.synccast.app.service.ClientService
 import com.synccast.app.service.HostService
 import com.synccast.app.util.DebugLogger
@@ -38,12 +39,13 @@ class MainActivity : ComponentActivity() {
                 var currentScreen by remember { mutableStateOf<Screen>(Screen.Home) }
                 val isHostRunning by HostService.isRunning.collectAsState()
                 val isClientRunning by ClientService.isRunning.collectAsState()
+                var selectedSourceMode by remember { mutableStateOf(AudioSourceMode.PLAYBACK_CAPTURE) }
 
                 var hasNearbyWifiPermission by remember {
                     mutableStateOf(checkNearbyWifiPermission())
                 }
 
-                // MediaProjection permission launcher
+                // MediaProjection permission launcher (Android 14+: start FGS only after granted)
                 val mediaProjectionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult()
                 ) { result ->
@@ -51,13 +53,16 @@ class MainActivity : ComponentActivity() {
                         DebugLogger.i(tag, "MediaProjection permission granted -> starting HostService")
                         val startIntent = Intent(this, HostService::class.java).apply {
                             action = HostService.ACTION_START
+                            putExtra(HostService.EXTRA_SOURCE_MODE, AudioSourceMode.PLAYBACK_CAPTURE.name)
                             putExtra(HostService.EXTRA_RESULT_CODE, result.resultCode)
                             putExtra(HostService.EXTRA_RESULT_DATA, result.data)
                         }
                         ContextCompat.startForegroundService(this, startIntent)
                     } else {
-                        DebugLogger.w(tag, "MediaProjection permission denied")
-                        Toast.makeText(this, "Screen capture permission denied", Toast.LENGTH_SHORT).show()
+                        val msg = "Screen capture permission denied"
+                        DebugLogger.w(tag, msg)
+                        HostService.reportError(msg)
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
 
@@ -89,11 +94,36 @@ class MainActivity : ComponentActivity() {
                     is Screen.Host -> {
                         HostScreen(
                             isStreaming = isHostRunning,
+                            selectedSourceMode = selectedSourceMode,
+                            onSelectSourceMode = { selectedSourceMode = it },
                             hasNearbyWifiPermission = hasNearbyWifiPermission,
                             onRequestPermissions = { checkAndRequestPermissions(permissionLauncher) },
                             onBack = { currentScreen = Screen.Home },
-                            onStartStream = {
-                                mediaProjectionLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
+                            onStartStream = { mode ->
+                                HostService.reportError(null)
+                                when (mode) {
+                                    AudioSourceMode.PLAYBACK_CAPTURE -> {
+                                        if (!checkRecordAudioPermission()) {
+                                            val msg = "RECORD_AUDIO permission required for audio capture"
+                                            DebugLogger.w(tag, msg)
+                                            HostService.reportError(msg)
+                                            checkAndRequestPermissions(permissionLauncher)
+                                        } else {
+                                            DebugLogger.i(tag, "Requesting MediaProjection consent dialog...")
+                                            mediaProjectionLauncher.launch(
+                                                mediaProjectionManager.createScreenCaptureIntent()
+                                            )
+                                        }
+                                    }
+                                    AudioSourceMode.TONE_GENERATOR -> {
+                                        DebugLogger.i(tag, "Starting HostService in ToneGenerator mode")
+                                        val startIntent = Intent(this, HostService::class.java).apply {
+                                            action = HostService.ACTION_START
+                                            putExtra(HostService.EXTRA_SOURCE_MODE, AudioSourceMode.TONE_GENERATOR.name)
+                                        }
+                                        ContextCompat.startForegroundService(this, startIntent)
+                                    }
+                                }
                             },
                             onStopStream = {
                                 val stopIntent = Intent(this, HostService::class.java).apply {
@@ -128,6 +158,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun checkRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun checkNearbyWifiPermission(): Boolean {

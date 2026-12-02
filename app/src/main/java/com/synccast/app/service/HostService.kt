@@ -10,9 +10,17 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.synccast.app.SyncCastApp
+import com.synccast.app.capture.AudioSource
+import com.synccast.app.capture.AudioSourceMode
+import com.synccast.app.capture.CaptureMetrics
+import com.synccast.app.capture.CaptureStatsTracker
+import com.synccast.app.capture.PlaybackCaptureSource
+import com.synccast.app.capture.ToneGeneratorSource
 import com.synccast.app.model.ConnectedClient
 import com.synccast.app.network.NetworkUtils
 import com.synccast.app.network.control.ControlProtocol
@@ -36,11 +44,21 @@ class HostService : Service() {
         const val ACTION_STOP = "com.synccast.app.ACTION_STOP_HOST"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_SOURCE_MODE = "extra_source_mode"
         const val NOTIFICATION_ID = 1001
         private const val TAG = "HostService"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
+
+        private val _activeSourceMode = MutableStateFlow(AudioSourceMode.PLAYBACK_CAPTURE)
+        val activeSourceMode = _activeSourceMode.asStateFlow()
+
+        private val _captureMetrics = MutableStateFlow(CaptureMetrics())
+        val captureMetrics = _captureMetrics.asStateFlow()
+
+        private val _captureError = MutableStateFlow<String?>(null)
+        val captureError = _captureError.asStateFlow()
 
         private val _hostIp = MutableStateFlow<String?>(null)
         val hostIp = _hostIp.asStateFlow()
@@ -59,6 +77,10 @@ class HostService : Service() {
 
         private val _lockStatus = MutableStateFlow(LockStatus())
         val lockStatus = _lockStatus.asStateFlow()
+
+        fun reportError(message: String?) {
+            _captureError.value = message
+        }
     }
 
     private val binder = LocalBinder()
@@ -67,9 +89,11 @@ class HostService : Service() {
     private lateinit var lockManager: LockManager
     private lateinit var nsdHelper: NsdHelper
     private lateinit var controlServer: HostControlServer
+    private lateinit var statsTracker: CaptureStatsTracker
 
     private var stateSyncJob: Job? = null
     private var mediaProjection: MediaProjection? = null
+    private var audioSource: AudioSource? = null
 
     inner class LocalBinder : Binder() {
         fun getService(): HostService = this@HostService
@@ -80,6 +104,7 @@ class HostService : Service() {
         lockManager = LockManager(this)
         nsdHelper = NsdHelper(this)
         controlServer = HostControlServer()
+        statsTracker = CaptureStatsTracker(this)
         startObservingSubcomponents()
     }
 
@@ -91,6 +116,7 @@ class HostService : Service() {
             launch { nsdHelper.isRegistered.collect { _isNsdRegistered.value = it } }
             launch { controlServer.listeningPort.collect { _listeningPort.value = it } }
             launch { controlServer.connectedClients.collect { _connectedClients.value = it } }
+            launch { statsTracker.metrics.collect { _captureMetrics.value = it } }
         }
     }
 
@@ -99,6 +125,10 @@ class HostService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                val modeName = intent.getStringExtra(EXTRA_SOURCE_MODE)
+                val sourceMode = AudioSourceMode.entries.firstOrNull { it.name == modeName }
+                    ?: AudioSourceMode.PLAYBACK_CAPTURE
+
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -106,45 +136,92 @@ class HostService : Service() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
-                startHostForeground(resultCode, resultData)
+                startHostForeground(sourceMode, resultCode, resultData)
             }
-            ACTION_STOP -> stopHost()
+            ACTION_STOP -> stopHost(clearError = true)
         }
         return START_NOT_STICKY
     }
 
-    private fun startHostForeground(resultCode: Int, resultData: Intent?) {
-        val notification = buildNotification("Starting Host TCP & NSD...")
+    private fun startHostForeground(
+        sourceMode: AudioSourceMode,
+        resultCode: Int,
+        resultData: Intent?
+    ) {
+        // Reset previous session state cleanly
+        stopAudioCaptureOnly()
+        _captureError.value = null
+        _activeSourceMode.value = sourceMode
 
-        // Android 14+ requirement: startForeground with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        // MUST happen right after user grants capture permission.
+        val notification = buildNotification("Starting Host (${sourceMode.displayName})...")
+
+        // Android 14+ requirement:
+        // Only start with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION after user granted permission.
+        // For ToneGenerator mode (no MediaProjection), use FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
+            val fgsType = if (sourceMode == AudioSourceMode.PLAYBACK_CAPTURE) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             }
-            startForeground(NOTIFICATION_ID, notification, fgsType)
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (e: SecurityException) {
+                val msg = "Foreground service start denied: ${e.message}"
+                DebugLogger.e(TAG, msg, e)
+                _captureError.value = msg
+                stopSelf()
+                return
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
 
         lockManager.acquireLocks("Host")
 
-        if (resultCode != 0 && resultData != null) {
-            try {
-                val mpManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                mediaProjection = mpManager.getMediaProjection(resultCode, resultData)
-                mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+        val source: AudioSource = when (sourceMode) {
+            AudioSourceMode.PLAYBACK_CAPTURE -> {
+                if (resultCode == 0 || resultData == null) {
+                    val msg = "MediaProjection permission token missing"
+                    DebugLogger.e(TAG, msg)
+                    _captureError.value = msg
+                    stopHost(clearError = false)
+                    return
+                }
+                val projection = try {
+                    val mpManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    mpManager.getMediaProjection(resultCode, resultData)
+                } catch (e: Exception) {
+                    val msg = "Failed to create MediaProjection: ${e.message}"
+                    DebugLogger.e(TAG, msg, e)
+                    _captureError.value = msg
+                    stopHost(clearError = false)
+                    return
+                }
+
+                if (projection == null) {
+                    val msg = "MediaProjection returned null"
+                    DebugLogger.e(TAG, msg)
+                    _captureError.value = msg
+                    stopHost(clearError = false)
+                    return
+                }
+
+                projection.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() {
-                        DebugLogger.w(TAG, "MediaProjection stopped by system")
+                        DebugLogger.w(TAG, "MediaProjection stopped by the system")
+                        _captureError.value = "MediaProjection stopped by the system"
                         mediaProjection = null
-                        stopHost()
+                        stopHost(clearError = false)
                     }
-                }, null)
+                }, Handler(Looper.getMainLooper()))
+
+                mediaProjection = projection
                 DebugLogger.i(TAG, "MediaProjection acquired")
-            } catch (e: Exception) {
-                DebugLogger.e(TAG, "Failed to acquire MediaProjection", e)
+                PlaybackCaptureSource(this, projection)
+            }
+            AudioSourceMode.TONE_GENERATOR -> {
+                ToneGeneratorSource()
             }
         }
 
@@ -156,22 +233,53 @@ class HostService : Service() {
         controlServer.start(ControlProtocol.DEFAULT_TCP_PORT) { boundPort ->
             DebugLogger.i(TAG, "TCP listening on port $boundPort -> registering NSD now")
             nsdHelper.registerService(port = boundPort)
-            updateNotification("Host active on ${ip ?: "Wi-Fi"}:$boundPort")
+            updateNotification("Host active (${sourceMode.displayName}) on ${ip ?: "Wi-Fi"}:$boundPort")
         }
 
+        // Start audio capture / tone generation + zero-allocation meter tracking
+        statsTracker.startTracking(isPlaybackCaptureMode = sourceMode == AudioSourceMode.PLAYBACK_CAPTURE)
+        audioSource = source
         _isRunning.value = true
-        DebugLogger.i(TAG, "HostService started")
+
+        source.start(
+            onChunk = { pcmBytes, lengthBytes, timestampNanos ->
+                // Hot path: zero allocations. Phase 4 will forward chunks to UDP sender here.
+                statsTracker.onAudioChunk(pcmBytes, lengthBytes, timestampNanos)
+            },
+            onError = { errMsg ->
+                serviceScope.launch {
+                    DebugLogger.e(TAG, "Capture error: $errMsg")
+                    _captureError.value = errMsg
+                    stopHost(clearError = false)
+                }
+            }
+        )
+
+        DebugLogger.i(TAG, "HostService started (${sourceMode.displayName})")
     }
 
-    fun getMediaProjection(): MediaProjection? = mediaProjection
+    private fun stopAudioCaptureOnly() {
+        try {
+            audioSource?.stop()
+        } catch (e: Exception) {
+            DebugLogger.e(TAG, "Error stopping AudioSource", e)
+        }
+        audioSource = null
+        statsTracker.stopTracking()
+    }
 
-    private fun stopHost() {
-        if (!_isRunning.value && mediaProjection == null) {
+    private fun stopHost(clearError: Boolean) {
+        if (!_isRunning.value && mediaProjection == null && audioSource == null) {
+            if (clearError) _captureError.value = null
             return
         }
         DebugLogger.i(TAG, "Stopping HostService")
         _isRunning.value = false
+        if (clearError) {
+            _captureError.value = null
+        }
 
+        stopAudioCaptureOnly()
         nsdHelper.unregisterService()
         controlServer.stop()
 
@@ -218,7 +326,7 @@ class HostService : Service() {
     }
 
     override fun onDestroy() {
-        stopHost()
+        stopHost(clearError = false)
         stateSyncJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
